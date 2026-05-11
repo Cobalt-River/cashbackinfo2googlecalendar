@@ -1,0 +1,27 @@
+# OAuth секреты Google — не коммитим!
+credentials.json
+token.json
+
+#Other
+mcc.json
+cashback.json
+opencode.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.Python
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db

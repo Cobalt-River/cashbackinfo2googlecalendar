@@ -1,0 +1,9 @@
+{
+  "calendar_id": "fb32feffd47517f20dc6b50cc6f89b4c0a3ea60b4aaf4f0c39d42614be13216f@group.calendar.google.com",
+  "cashback_file": "cashback.json",
+  "mcc_file": "mcc.json",
+  "credentials_file": "credentials.json",
+  "token_file": "token.json",
+  "min_percentage": 0,
+  "cashback_block_marker": "💳 Кэшбэк:"
+}

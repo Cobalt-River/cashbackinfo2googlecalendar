@@ -6,11 +6,16 @@
 1. Читает cashback.json (твои карты с выбранными категориями на месяц).
 2. Авторизуется в Google Calendar API через OAuth 2.0.
 3. Берёт события текущего месяца из указанного календаря.
-4. Для каждого события извлекает название категории кэшбэка из описания.
-   Если в описании указан MCC-тег (#5411), дополнительно проверяет
-   по mcc.json, что код соответствует категории банка.
-5. Находит все карты, у которых на текущий месяц есть категория
-   с точно таким же названием.
+4. Для каждого события извлекает из описания:
+   - название категории кэшбэка (текст до MCC-тега),
+   - MCC-код (#5411) — опционально.
+5. Поиск карт:
+   - Если в описании есть текстовая категория — ищет карты с таким же
+     названием категории на текущий месяц. Если указан MCC-тег,
+     дополнительно сверяет его по mcc.json с категорией банка.
+   - Если в описании **только** MCC-код (без текста категории) —
+     определяет категорию по mcc.json и находит все подходящие карты.
+   - Если нет ни категории, ни MCC — событие пропускается.
 6. Добавляет (или обновляет) в описании события блок "💳 Кэшбэк:"
    с отсортированным по % списком карт.
 """
@@ -122,6 +127,59 @@ class MatchedCard:
             f"• {self.card_name} ({self.owner}) — "
             f"{self.percentage:g}% {self.emoji} {self.category_name}{limit_part}"
         )
+
+
+def find_cards_by_mcc(
+    mcc_code: int,
+    cashback: list[dict],
+    month_name: str,
+    year: str,
+    mcc_data: dict,
+) -> list[MatchedCard]:
+    """Поиск карт по MCC-коду, когда в описании нет текстовой категории.
+
+    Для каждой карты проверяет все её категории на текущий месяц
+    и смотрит в mcc.json, подходит ли MCC-код для этой категории.
+    """
+    results: list[MatchedCard] = []
+
+    for card in cashback:
+        card_name = card.get("name", "") or card.get("bankId", "")
+        owner = card.get("owner", "")
+
+        for cat in card.get("categories", []):
+            if not cat.get("isVisible", True):
+                continue
+            if cat.get("month") != month_name:
+                continue
+            if str(cat.get("year")) != str(year):
+                continue
+
+            cat_name = cat.get("name", "")
+            percentage = float(cat.get("percentage") or 0)
+            emoji = cat.get("emoji", "")
+            limit = cat.get("limit", "") or ""
+
+            # Проверяем MCC для этой категории в указанном банке
+            bank_id = card.get("bankId", "")
+            codes = find_card_mcc_codes(mcc_data, bank_id, cat_name)
+            if codes is None or not mcc_matches(mcc_code, codes):
+                continue
+
+            results.append(
+                MatchedCard(
+                    owner=owner,
+                    card_name=card_name,
+                    category_name=cat_name,
+                    percentage=percentage,
+                    emoji=emoji,
+                    limit=limit,
+                    is_all_purchases=(cat_name == "Все покупки"),
+                )
+            )
+
+    results.sort(key=lambda m: (m.is_all_purchases, -m.percentage))
+    return results
 
 
 def find_matching_cards(
@@ -353,47 +411,85 @@ def main() -> int:
         title = ev.get("summary") or ""
         description = ev.get("description") or ""
         category = extract_category_from_description(description, marker)
-        if category is None:
-            skipped_no_category += 1
-            continue
-
         mcc_code = extract_mcc_from_description(description, marker)
 
-        cards = find_matching_cards(
-            category=category,
-            cashback=cashback,
-            month_name=month_ru,
-            year=year_str,
-            mcc=mcc_code,
-            mcc_data=mcc_data,
-        )
-        cards = [c for c in cards if c.percentage >= min_percent]
+        # Случай 1: в описании только MCC-код — ищем карты по нему
+        if category is None and mcc_code is not None:
+            cards = find_cards_by_mcc(
+                mcc_code=mcc_code,
+                cashback=cashback,
+                month_name=month_ru,
+                year=year_str,
+                mcc_data=mcc_data,
+            )
+            cards = [c for c in cards if c.percentage >= min_percent]
+            has_old_block = marker in description
 
-        has_old_block = marker in description
+            if not cards:
+                skipped_no_match += 1
+                if not has_old_block:
+                    continue
 
-        if not cards:
-            skipped_no_match += 1
-            if not has_old_block:
+            block = build_cashback_block(cards, marker)
+            new_base = strip_existing_block(description, marker)
+            new_desc = merge_description(new_base, block)
+
+            if new_desc.strip() == description.strip():
                 continue
 
-        block = build_cashback_block(cards, marker)
-        new_base = strip_existing_block(description, marker)
-        new_desc = merge_description(new_base, block)
+            try:
+                service.events().patch(
+                    calendarId=calendar_id,
+                    eventId=ev["id"],
+                    body={"description": new_desc},
+                ).execute()
+                updated += 1
+                print(f"✏️  «{title}» | MCC {mcc_code} → {len(cards)} карт(ы)")
+            except HttpError as err:
+                print(f"⚠️  Ошибка при обновлении {ev.get('id')}: {err}", file=sys.stderr)
 
-        if new_desc.strip() == description.strip():
+        # Случай 2: есть текстовая категория — обычный поиск (с опциональной проверкой MCC)
+        elif category is not None:
+            cards = find_matching_cards(
+                category=category,
+                cashback=cashback,
+                month_name=month_ru,
+                year=year_str,
+                mcc=mcc_code,
+                mcc_data=mcc_data,
+            )
+            cards = [c for c in cards if c.percentage >= min_percent]
+
+            has_old_block = marker in description
+
+            if not cards:
+                skipped_no_match += 1
+                if not has_old_block:
+                    continue
+
+            block = build_cashback_block(cards, marker)
+            new_base = strip_existing_block(description, marker)
+            new_desc = merge_description(new_base, block)
+
+            if new_desc.strip() == description.strip():
+                continue
+
+            try:
+                service.events().patch(
+                    calendarId=calendar_id,
+                    eventId=ev["id"],
+                    body={"description": new_desc},
+                ).execute()
+                updated += 1
+                mcc_part = f" | MCC {mcc_code}" if mcc_code is not None else ""
+                print(f"✏️  «{title}» | категория «{category}»{mcc_part} → {len(cards)} карт(ы)")
+            except HttpError as err:
+                print(f"⚠️  Ошибка при обновлении {ev.get('id')}: {err}", file=sys.stderr)
+
+        # Случай 3: нет ни категории, ни MCC — пропускаем
+        else:
+            skipped_no_category += 1
             continue
-
-        try:
-            service.events().patch(
-                calendarId=calendar_id,
-                eventId=ev["id"],
-                body={"description": new_desc},
-            ).execute()
-            updated += 1
-            mcc_part = f" | MCC {mcc_code}" if mcc_code is not None else ""
-            print(f"✏️  «{title}» | категория «{category}»{mcc_part} → {len(cards)} карт(ы)")
-        except HttpError as err:
-            print(f"⚠️  Ошибка при обновлении {ev.get('id')}: {err}", file=sys.stderr)
 
     print(
         f"\n✅ Готово. Обновлено: {updated}, "
